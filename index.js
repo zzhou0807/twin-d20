@@ -278,78 +278,416 @@ const TwinD20 = (() => {
         globalThis.localStorage.setItem(key, JSON.stringify({ key: ticket.key, receipt }));
         return receipt;
     }
-    return { parse, preview, ledger, resolve, chance };
+    return { parse, preview, ledger, resolve, chance, die };
 })();
 
 (() => {
     "use strict";
+    const controllerKey = "__twinD20Controller";
+    globalThis[controllerKey]?.dispose?.();
+    const widgetId = "twin-d20-judge";
+    const settingsId = "twin-d20-settings-drawer";
+    const menuId = "twin-d20-menu-entry";
+    const styleId = "twin-d20-style";
+    const settingKey = "twin-d20:enabled";
+    const version = "1.1.0";
     const context = () => globalThis.SillyTavern.getContext();
-    const widget = "twin-d20-judge";
-    function current() {
-        const ctx = context();
-        const chatId = ctx.getCurrentChatId?.() || ctx.chatId;
-        const message = ctx.chat?.at(-1);
-        if (!chatId || !message || message.is_user || message.is_system || !message.mes?.includes("【待骰")) return null;
-        const owner = ctx.groupId || ctx.characters?.[ctx.characterId]?.avatar || ctx.characterId;
-        return { text: message.mes, scope: `酒馆:${owner}:${chatId}`, index: ctx.chat.length - 1 };
+    const errorText = error => error?.message || String(error);
+    let enabled = true;
+    let settingError = "";
+    let popupError = "";
+    let testMessage = "";
+    let actionMessage = "";
+    let snapshot = { state: "正在检测…" };
+    let settingsView;
+    let menuView;
+    let timer;
+    let disposed = false;
+    let eventSource;
+    let popupOpen = false;
+    let fallbackDialog;
+    let ownedMenuContainer;
+    const subscriptions = [];
+
+    try {
+        enabled = globalThis.localStorage.getItem(settingKey) !== "0";
+    } catch (error) {
+        settingError = `无法读取启用状态：${errorText(error)}`;
     }
-    function mount() {
-        document.getElementById(widget)?.remove();
-        const active = current();
-        if (!active) return;
-        const block = document.querySelector(`#chat .mes[mesid="${active.index}"] .mes_block`);
-        if (!block) return;
-        const box = document.createElement("div");
-        box.id = widget;
-        box.style.cssText = "margin:10px 0;padding:10px 14px;border:1px solid #caae7688;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.93em;line-height:1.6";
-        const info = document.createElement("div");
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "menu_button";
-        button.style.cssText = "width:auto;margin:8px 0 0;padding:7px 12px";
-        const status = document.createElement("div");
-        box.append(info, button, status);
-        block.append(box);
+
+    function element(tag, className, text) {
+        const result = document.createElement(tag);
+        if (className) result.className = className;
+        if (text !== undefined) result.textContent = text;
+        return result;
+    }
+
+    function setText(target, text) {
+        if (target.textContent !== text) target.textContent = text;
+    }
+
+    function inspect() {
         try {
-            const ticket = TwinD20.parse(active.text);
-            const result = TwinD20.ledger(active.scope, ticket);
-            info.textContent = "双界 D20  ·  " + TwinD20.preview(ticket);
-            button.textContent = result ? "取回原裁定" : "封盘掷骰并填入输入框";
-            button.onclick = () => {
-                try {
-                    const now = current();
-                    if (!now || now.scope !== active.scope || now.index !== active.index || now.text !== active.text) {
-                        mount();
-                        return;
-                    }
-                    const field = document.querySelector("#send_textarea");
-                    const ctx = context();
-                    if (!field || field.disabled || field.value.trim() || ctx.streamingProcessor || (typeof ctx.isGenerating === "function" && ctx.isGenerating())) {
-                        status.textContent = "请等待生成结束并清空输入框，不会覆盖草稿。";
-                        return;
-                    }
-                    field.value = TwinD20.ledger(active.scope, ticket, true);
-                    field.dispatchEvent(new Event("input", { bubbles: true }));
-                    field.focus();
-                    button.textContent = "取回原裁定";
-                    status.textContent = "已填入，请核对后手动发送。";
-                } catch (error) {
-                    status.textContent = error.message;
-                }
-            };
+            const ctx = context();
+            const chatId = ctx.getCurrentChatId?.() || ctx.chatId;
+            if (!chatId) return { state: "未开聊天" };
+            const generating = Boolean(ctx.streamingProcessor || (typeof ctx.isGenerating === "function" && ctx.isGenerating()));
+            const message = ctx.chat?.at(-1);
+            if (!message || message.is_user || message.is_system || typeof message.mes !== "string" || !message.mes.includes("【待骰")) {
+                return { state: generating ? "生成中 · 等待 GM 待骰单" : "等待 GM 待骰单" };
+            }
+            const owner = ctx.groupId || ctx.characters?.[ctx.characterId]?.avatar || ctx.characterId;
+            const active = { text: message.mes, scope: `酒馆:${owner}:${chatId}`, index: ctx.chat.length - 1 };
+            const id = /【待骰\s*#?(\d{1,7})】/.exec(message.mes.normalize("NFKC"))?.[1];
+            try {
+                const ticket = TwinD20.parse(active.text);
+                const receipt = TwinD20.ledger(active.scope, ticket);
+                const state = generating ? `生成中 · #${ticket.id}` : receipt ? `已裁定 · #${ticket.id}` : `待裁定 · #${ticket.id}`;
+                return { active, ticket, receipt, generating, state, preview: TwinD20.preview(ticket) };
+            } catch (error) {
+                return { active, generating, state: `${generating ? "生成中" : "待骰单错误"}${id ? ` · #${id}` : ""}`, error: errorText(error) };
+            }
         } catch (error) {
-            info.textContent = `双界 D20 · 未掷骰：${error.message}`;
-            button.remove();
+            return { state: "检测失败", error: errorText(error) };
         }
     }
-    const { eventSource, eventTypes } = context();
-    let timer;
+
+    function sameMessage(first, second) {
+        const left = first?.active;
+        const right = second?.active;
+        if (!left || !right) return !left && !right;
+        return left.scope === right.scope && left.index === right.index && left.text === right.text;
+    }
+
+    function makeView() {
+        const panel = element("div", "twin-d20-panel");
+        const heading = element("div", "twin-d20-heading");
+        const versionText = element("div", "twin-d20-version", `版本 ${version}`);
+        const label = element("label", "twin-d20-enable");
+        const checkbox = element("input");
+        checkbox.type = "checkbox";
+        label.append(checkbox, element("span", "", "启用本地裁判"));
+        heading.append(label, versionText);
+        const state = element("div", "twin-d20-state");
+        state.setAttribute("role", "status");
+        state.setAttribute("aria-live", "polite");
+        const details = element("div", "twin-d20-details");
+        const feedback = element("div", "twin-d20-feedback");
+        const preview = element("div", "twin-d20-preview");
+        const hint = element("div", "twin-d20-hint");
+        const actions = element("div", "twin-d20-actions");
+        const test = element("button", "menu_button", "试掷 D20");
+        const recheck = element("button", "menu_button", "重新检测");
+        const testResult = element("div", "twin-d20-test-result");
+        test.type = recheck.type = "button";
+        actions.append(test, recheck);
+        panel.append(heading, state, details, preview, hint, feedback, actions, testResult);
+        checkbox.addEventListener("change", () => {
+            try {
+                globalThis.localStorage.setItem(settingKey, checkbox.checked ? "1" : "0");
+                enabled = checkbox.checked;
+                settingError = "";
+                actionMessage = "";
+            } catch (error) {
+                settingError = `无法保存启用状态：${errorText(error)}`;
+            }
+            render();
+        });
+        test.addEventListener("click", () => {
+            try {
+                testMessage = `试掷 D20：${TwinD20.die(20)}（仅测试，不计入账本）`;
+            } catch (error) {
+                testMessage = `试掷失败：${errorText(error)}`;
+            }
+            renderViews();
+        });
+        recheck.addEventListener("click", () => {
+            actionMessage = "";
+            render();
+        });
+        return { panel, checkbox, state, details, feedback, preview, hint, testResult };
+    }
+
+    function ensureStyle() {
+        if (document.getElementById(styleId)) return;
+        const style = element("style");
+        style.id = styleId;
+        style.textContent = `
+            .twin-d20-panel { box-sizing: border-box; min-width: 0; max-width: 100%; padding: .8em; border: 1px solid #515765; border-radius: .6em; background: #252830; color: #f1f2f4; overflow-wrap: anywhere; }
+            .twin-d20-panel .twin-d20-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5em; margin-bottom: .7em; }
+            .twin-d20-panel .twin-d20-enable { display: inline-flex; align-items: center; gap: .4em; margin: 0; white-space: nowrap; color: inherit; }
+            .twin-d20-panel .twin-d20-enable input { flex: none; width: auto; height: auto; margin: 0; accent-color: #d4bb80; }
+            .twin-d20-panel .twin-d20-version { margin-left: auto; color: #c2c5ce; font-size: .9em; white-space: nowrap; }
+            .twin-d20-panel .twin-d20-state { display: flex; align-items: center; gap: .55em; padding: .55em .7em; border-radius: .4em; background: #363a45; font-weight: bold; }
+            .twin-d20-panel .twin-d20-state::before { content: ''; flex: none; width: .6em; height: .6em; border-radius: 50%; background: #9aa3b5; }
+            .twin-d20-panel .twin-d20-state[data-kind='ready']::before { background: #ebc875; }
+            .twin-d20-panel .twin-d20-state[data-kind='done']::before { background: #84d4a5; }
+            .twin-d20-panel .twin-d20-state[data-kind='error']::before { background: #ff9187; }
+            .twin-d20-panel .twin-d20-details, .twin-d20-panel .twin-d20-preview, .twin-d20-panel .twin-d20-feedback, .twin-d20-panel .twin-d20-test-result { white-space: pre-wrap; margin-top: .65em; }
+            .twin-d20-panel .twin-d20-details { color: #ffb3aa; }
+            .twin-d20-panel .twin-d20-hint, .twin-d20-panel .twin-d20-test-result { color: #c7ccd6; font-size: .92em; }
+            .twin-d20-panel .twin-d20-hint { margin-top: .5em; }
+            .twin-d20-panel .twin-d20-details:empty, .twin-d20-panel .twin-d20-preview:empty, .twin-d20-panel .twin-d20-hint:empty, .twin-d20-panel .twin-d20-feedback:empty, .twin-d20-panel .twin-d20-test-result:empty { display: none; }
+            .twin-d20-panel .twin-d20-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5em; margin-top: .8em; }
+            .twin-d20-panel .twin-d20-actions .menu_button { width: 100%; margin: 0; padding: .5em .3em; background: #454b59; border: 1px solid #717a8c; color: #fff; white-space: nowrap; }
+            .twin-d20-panel .twin-d20-actions .menu_button:hover { background: #555e6f; }
+            .twin-d20-dialog { box-sizing: border-box; width: min(32rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto; border: 1px solid #717a8c; border-radius: .7em; background: #252830; color: #f1f2f4; }
+            .twin-d20-dialog::backdrop { background: #000a; }
+            .twin-d20-dialog > .menu_button { display: block; margin: .8em 0 0 auto; padding: .5em 1.2em; background: #454b59; border: 1px solid #717a8c; color: #fff; }
+            #${widgetId} .twin-d20-message-button[hidden] { display: none !important; }
+        `;
+        (document.head || document.documentElement).append(style);
+    }
+
+    function ensureSettings() {
+        const container = document.getElementById("extensions_settings");
+        if (!container || container.contains(document.getElementById(settingsId))) return;
+        const drawer = element("div", "inline-drawer");
+        drawer.id = settingsId;
+        const header = element("div", "inline-drawer-toggle inline-drawer-header");
+        const title = element("b", "", "双界 D20 · 本地裁判");
+        const icon = element("div", "inline-drawer-icon fa-solid fa-circle-chevron-down down");
+        header.append(title, icon);
+        const content = element("div", "inline-drawer-content");
+        settingsView = makeView();
+        content.append(settingsView.panel);
+        drawer.append(header, content);
+        container.append(drawer);
+    }
+
+    function ensureMenu() {
+        const menu = document.getElementById("extensionsMenu");
+        if (!menu) return;
+        let container = menu.querySelector("#twin-d20-wand-container");
+        if (!container) {
+            container = element("div", "extension_container");
+            container.id = "twin-d20-wand-container";
+            ownedMenuContainer = container;
+            menu.append(container);
+        }
+        const existing = document.getElementById(menuId);
+        if (existing && container.contains(existing)) return;
+        existing?.remove();
+        const entry = element("div", "list-group-item flex-container flexGap5 interactable");
+        entry.id = menuId;
+        entry.setAttribute("role", "button");
+        entry.tabIndex = 0;
+        const icon = element("i", "fa-solid fa-dice-d20");
+        icon.setAttribute("aria-hidden", "true");
+        entry.append(icon, element("span", "", "双界 D20 · 本地裁判"));
+        entry.addEventListener("click", openPopup);
+        entry.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                entry.click();
+            }
+        });
+        container.append(entry);
+    }
+
+    function releasePopup(view) {
+        if (menuView === view) {
+            menuView = undefined;
+            popupOpen = false;
+        }
+    }
+
+    function openFallback(view) {
+        const dialog = element("dialog", "twin-d20-dialog");
+        const close = element("button", "menu_button", "关闭");
+        close.type = "button";
+        close.addEventListener("click", () => dialog.close());
+        dialog.append(view.panel, close);
+        dialog.addEventListener("close", () => {
+            dialog.remove();
+            fallbackDialog = undefined;
+            releasePopup(view);
+        });
+        try {
+            document.body.append(dialog);
+            if (typeof dialog.showModal !== "function") throw new Error("浏览器不支持对话框");
+            fallbackDialog = dialog;
+            renderViews();
+            dialog.showModal();
+        } catch (error) {
+            dialog.remove();
+            fallbackDialog = undefined;
+            releasePopup(view);
+            popupError = `无法打开弹窗：${errorText(error)}；请在扩展设置中查看。`;
+            renderViews();
+            const drawer = document.getElementById(settingsId);
+            const content = drawer?.querySelector(".inline-drawer-content");
+            if (content && globalThis.getComputedStyle(content).display === "none") drawer.querySelector(".inline-drawer-toggle")?.click();
+            drawer?.scrollIntoView?.({ block: "center" });
+        }
+    }
+
+    function openPopup() {
+        if (popupOpen) return;
+        render();
+        popupError = "";
+        popupOpen = true;
+        const view = makeView();
+        view.panel.id = "twin-d20-popup-panel";
+        menuView = view;
+        renderViews();
+        try {
+            const ctx = context();
+            if (typeof ctx.callGenericPopup === "function") {
+                Promise.resolve(ctx.callGenericPopup(view.panel, ctx.POPUP_TYPE?.TEXT ?? 1, "", { okButton: "关闭", leftAlign: true })).then(
+                    () => releasePopup(view),
+                    error => {
+                        if (disposed) return;
+                        popupError = `酒馆弹窗失败：${errorText(error)}`;
+                        openFallback(view);
+                    },
+                );
+                return;
+            }
+        } catch (error) {
+            popupError = `酒馆弹窗失败：${errorText(error)}`;
+        }
+        openFallback(view);
+    }
+
+    function renderViews() {
+        for (const view of [settingsView, menuView]) {
+            if (!view) continue;
+            view.checkbox.checked = enabled;
+            setText(view.state, enabled ? snapshot.state : "已暂停");
+            view.state.dataset.kind = !enabled ? "paused" : snapshot.error ? "error" : snapshot.receipt ? "done" : snapshot.ticket ? "ready" : "waiting";
+            setText(view.details, [settingError, popupError, snapshot.error].filter(Boolean).join("\n"));
+            setText(view.preview, snapshot.preview ? snapshot.preview.split("\n").slice(1).join("\n") : "");
+            setText(view.hint, snapshot.ticket && enabled ? "请在最新 GM 消息下方操作正式待骰单。" : "");
+            setText(view.feedback, actionMessage);
+            setText(view.testResult, testMessage);
+        }
+    }
+
+    function adjudicate() {
+        try {
+            const now = inspect();
+            if (!enabled || !sameMessage(snapshot, now) || !now.ticket || now.error) {
+                actionMessage = "待骰单或插件状态已变化，请重新核对。";
+                render();
+                return;
+            }
+            const field = document.querySelector("#send_textarea");
+            if (!field || field.disabled || field.readOnly || field.value.trim() || now.generating) {
+                actionMessage = "请等待生成结束并清空输入框，不会覆盖草稿。";
+                renderViews();
+                renderMessage();
+                return;
+            }
+            field.value = TwinD20.ledger(now.active.scope, now.ticket, true);
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.focus();
+            actionMessage = "已填入，请核对后手动发送。";
+            render();
+        } catch (error) {
+            actionMessage = errorText(error);
+            renderViews();
+            renderMessage();
+        }
+    }
+
+    function renderMessage() {
+        let box = document.getElementById(widgetId);
+        const active = snapshot.active;
+        const block = active && enabled ? document.querySelector(`#chat .mes[mesid="${active.index}"] .mes_block`) : null;
+        if (!block) {
+            box?.remove();
+            return;
+        }
+        if (box && (box.parentElement !== block || !box.querySelector(".twin-d20-message-info"))) {
+            box.remove();
+            box = null;
+        }
+        if (!box) {
+            box = element("div");
+            box.id = widgetId;
+            box.style.cssText = "margin:10px 0;padding:10px 14px;border:1px solid #caae7688;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.93em;line-height:1.6";
+            const info = element("div", "twin-d20-message-info");
+            const button = element("button", "menu_button twin-d20-message-button");
+            button.type = "button";
+            button.style.cssText = "width:auto;margin:8px 0 0;padding:7px 12px";
+            button.addEventListener("click", adjudicate);
+            box.append(info, button, element("div", "twin-d20-message-status"));
+            block.append(box);
+        }
+        const info = box.querySelector(".twin-d20-message-info");
+        const button = box.querySelector(".twin-d20-message-button");
+        const status = box.querySelector(".twin-d20-message-status");
+        setText(info, snapshot.error ? `双界 D20 · 未掷骰：${snapshot.error}` : `双界 D20  ·  ${snapshot.preview}`);
+        button.hidden = !snapshot.ticket;
+        button.disabled = Boolean(snapshot.generating);
+        setText(button, snapshot.generating ? "请等待生成结束" : snapshot.receipt ? "取回原裁定" : "封盘掷骰并填入输入框");
+        setText(status, actionMessage);
+    }
+
+    function subscribe(ctx) {
+        if (!ctx?.eventSource?.on || !ctx.eventTypes || eventSource === ctx.eventSource) return;
+        for (const [type, handler] of subscriptions) eventSource?.removeListener?.(type, handler);
+        subscriptions.length = 0;
+        eventSource = ctx.eventSource;
+        for (const name of ["APP_READY", "CHAT_CHANGED", "CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED", "MESSAGE_SWIPED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) {
+            const type = ctx.eventTypes[name];
+            if (type) {
+                eventSource.on(type, refresh);
+                subscriptions.push([type, refresh]);
+            }
+        }
+    }
+
+    function render() {
+        if (disposed) return;
+        ensureStyle();
+        ensureSettings();
+        ensureMenu();
+        try { subscribe(context()); } catch {}
+        const next = inspect();
+        if (!sameMessage(snapshot, next)) actionMessage = "";
+        snapshot = next;
+        renderViews();
+        renderMessage();
+    }
+
     function refresh() {
-        clearTimeout(timer);
-        timer = setTimeout(mount, 150);
+        if (!disposed && !timer) timer = setTimeout(() => { timer = null; render(); }, 150);
     }
-    for (const type of ["APP_READY", "CHAT_CHANGED", "CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED", "MESSAGE_SWIPED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "GENERATION_ENDED"]) {
-        if (eventTypes[type]) eventSource.on(eventTypes[type], refresh);
-    }
-    refresh();
+
+    const observer = new MutationObserver(() => {
+        const settings = document.getElementById("extensions_settings");
+        const menu = document.getElementById("extensionsMenu");
+        const block = enabled && snapshot.active && document.querySelector(`#chat .mes[mesid="${snapshot.active.index}"] .mes_block`);
+        if ((settings && !settings.contains(document.getElementById(settingsId))) ||
+            (menu && !menu.contains(document.getElementById(menuId))) ||
+            (block && !block.contains(document.getElementById(widgetId)))) refresh();
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    const onStorage = event => {
+        if (event.key === settingKey || event.key === null) {
+            try {
+                enabled = globalThis.localStorage.getItem(settingKey) !== "0";
+                settingError = "";
+            } catch (error) {
+                settingError = `无法读取启用状态：${errorText(error)}`;
+            }
+        }
+        if (event.key === null || event.key === settingKey || event.key.startsWith("twin-d20:1:")) refresh();
+    };
+    globalThis.addEventListener("storage", onStorage);
+    globalThis[controllerKey] = {
+        dispose() {
+            disposed = true;
+            clearTimeout(timer);
+            observer.disconnect();
+            globalThis.removeEventListener("storage", onStorage);
+            for (const [type, handler] of subscriptions) eventSource?.removeListener?.(type, handler);
+            fallbackDialog?.remove();
+            for (const id of [widgetId, settingsId, menuId, styleId]) document.getElementById(id)?.remove();
+            if (ownedMenuContainer && !ownedMenuContainer.children.length) ownedMenuContainer.remove();
+        },
+    };
+    render();
 })();
