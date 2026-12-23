@@ -1,0 +1,355 @@
+const TwinD20 = (() => {
+    "use strict";
+    const modes = ["劣", "平", "优"];
+    const scales = { 人: 1, S: 2, M: 3, L: 4, XL: 6, XXL: 8 };
+    const events = ["旧线索显露", "带条件的交易", "第三方介入", "路线或环境变化", "补给压力", "既有威胁逼近"];
+    const labels = ["大成", "达成", "差一点", "受阻", "重挫"];
+    const clockSteps = [[3, 0], [2, 0], [1, 1], [0, 1], [0, 2]];
+    const ensure = (value, message) => {
+        if (!value) throw new Error(message);
+    };
+    const signed = value => value >= 0 ? `+${value}` : String(value);
+    const percent = ratio => `${Number((100 * ratio).toFixed(2))}%`;
+    const number = (text, min, max, label) => {
+        const value = Number(text);
+        ensure(/^[+-]?\d+$/.test(text) && value >= min && value <= max, `${label}须为 ${min}～${max} 的整数，收到「${text}」。`);
+        return value;
+    };
+    const name = text => {
+        ensure(/^[\p{L}\p{N}·_.\-]{1,24}$/u.test(text), `请使用不带空格或标点的简短代称：${text}`);
+        return text;
+    };
+    function pair(text, clock) {
+        const parts = text.split("/");
+        ensure(parts.length === 2, `「${text}」应写成 当前值/上限。`);
+        const max = number(parts[1], clock ? 2 : 1, clock ? 12 : 9999, "上限");
+        return [number(parts[0], 0, clock ? max - 1 : max, "当前值"), max];
+    }
+    function stats(fields) {
+        const [attribute, level, training, situation, mode] = fields;
+        const match = /^([力敏体智感魅])(\d+)$/.exec(attribute);
+        ensure(match, `属性须写成「敏7」这样的单个字段，收到「${attribute}」。`);
+        const modifier = Math.max(-4, Math.min(5, number(match[2], 0, 13, "有效属性") - 5));
+        const rank = number(level, 1, 99, "等级");
+        ensure(["生", "熟"].includes(training), "训练栏只写「生」或「熟」。");
+        ensure(modes.includes(mode), "骰态只写「优」「平」「劣」。");
+        const trained = training === "熟" ? Math.min(5, 2 + Math.floor((rank - 1) / 5)) : 0;
+        const other = number(situation, -2, 2, "情境净修正");
+        return { modifier, bonus: modifier + trained + other, mode };
+    }
+    function parse(raw) {
+        ensure(typeof raw === "string" && raw.length <= 100000, "请只粘贴本次待骰单。");
+        const text = raw.normalize("NFKC").replace(/[\u200b-\u200d\ufeff]/g, "");
+        const begin = /【待骰\s*#?(\d{1,7})】/g;
+        const match = [...text.matchAll(begin)];
+        ensure(match.length === 1 && (text.match(/【待骰/g) || []).length === 1 && (text.match(/【封盘】/g) || []).length === 1, "需要且只接受一张完整的【待骰 1】…【封盘】。");
+        const id = number(match[0][1], 1, 9999999, "票号");
+        const start = match[0].index + match[0][0].length;
+        const end = text.indexOf("【封盘】");
+        ensure(end > start && end - start < 4096, "封盘标记顺序不对或内容过长。");
+        const lines = text.slice(start, end).split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean);
+        ensure(lines.length > 0 && lines.length <= 32, "待骰单须有 1～32 行。");
+        const ticket = { id, key: lines.join("\n"), units: new Map(), actions: [], costs: new Map() };
+        for (const line of lines) {
+            const [kind, ...args] = line.split(" ");
+            const expect = size => ensure(args.length === size, `「${line}」应有 ${size} 个参数，实际 ${args.length} 个。请检查空格。`);
+            if (kind === "约") {
+                ensure(!ticket.stakes, "只可有一行约定。");
+                const stakes = args.join(" ").split("|").map(side => side.trim());
+                ensure(stakes.length === 3 && stakes.every(side => side && side.length <= 80 && !/[【】{}<>]/.test(side)), "约定须为三段短句，用 | 分隔。");
+                ticket.stakes = stakes;
+            } else if (kind === "耗") {
+                expect(4);
+                const owner = name(args[0]);
+                ensure(!ticket.costs.has(owner), `${owner} 每单只能有一行消耗。`);
+                const now = number(args[2], 1, 99999999, "资源现值");
+                ticket.costs.set(owner, { item: name(args[1]), now, used: number(args[3], 1, now, "消耗量") });
+            } else if (["检", "钟", "事"].includes(kind)) {
+                ensure(!ticket.kind, "检、钟、事、战斗不可混单。");
+                ticket.kind = kind;
+                expect(kind === "事" ? 2 : kind === "检" ? 7 : 9);
+                ticket.subject = name(args[0]);
+                if (kind === "事") {
+                    ticket.risk = number(args[1], 1, 3, "风险档");
+                } else {
+                    ticket.stat = stats(args.slice(1, 6));
+                    ticket.dc = number(args[6], 5, 26, "DC");
+                    if (kind === "钟") {
+                        ticket.progress = pair(args[7], true);
+                        ticket.danger = pair(args[8], true);
+                    }
+                }
+            } else if (Object.hasOwn(scales, kind)) {
+                ensure(!ticket.kind || ticket.kind === "战", "不同类别不可混单。");
+                ticket.kind = "战";
+                expect(4);
+                const actor = name(args[0]);
+                ensure(!ticket.units.has(actor), `${actor} 重复登记。`);
+                const [hp, max] = pair(args[1], false);
+                ticket.units.set(actor, { kind, hp, max, ac: number(args[2], 5, 26, "AC"), shield: number(args[3], 0, 999, "护盾") });
+            } else if (["攻", "术", "疗"].includes(kind)) {
+                ensure(ticket.kind === "战", "请把参战单位写在行动前。");
+                expect(kind === "攻" ? 8 : kind === "术" ? 9 : 3);
+                const [actor, target] = args;
+                const source = ticket.units.get(actor);
+                const victim = ticket.units.get(target);
+                ensure(source && victim, `请先登记双方：${actor}、${target}。`);
+                ensure((source.kind === "人") === (victim.kind === "人"), "人和舰不能直接互扣生命，请另开登舰或破坏目标钟。");
+                ensure(kind === "疗" || actor !== target, "攻击与术式不能以自身为目标。");
+                ensure(!ticket.actions.some(move => move.actor === actor), `${actor} 一轮只能有一个主动作。`);
+                const sides = number(args.at(-1), 0, 12, "骰面");
+                ensure([4, 6, 8, 10, 12].includes(sides) || (kind === "术" && sides === 0), "骰面限 4、6、8、10、12；束缚术可写 0。");
+                const move = { kind, actor, target, sides };
+                if (kind !== "疗") move.stat = stats(args.slice(2, 7));
+                if (kind === "术") move.dc = number(args[7], 5, 26, "豁免DC");
+                ticket.actions.push(move);
+            } else {
+                throw new Error(`无法识别「${line}」，不要用列表符或代码围栏包住单内各行。`);
+            }
+        }
+        ensure(ticket.kind, "缺少判定行。");
+        if (ticket.kind === "战") {
+            ensure(!ticket.stakes && ticket.actions.length > 0, "战斗单只写单位、动作及消耗，至少一个动作。");
+            for (const move of ticket.actions) {
+                ensure(move.kind === "攻" || ticket.costs.has(move.actor), `术或疗的执行者 ${move.actor} 必须有「耗」行。`);
+            }
+            for (const actor of ticket.costs.keys()) ensure(ticket.actions.some(move => move.actor === actor), `${actor} 没有对应动作。`);
+        } else if (ticket.kind === "事") {
+            ensure(!ticket.stakes && !ticket.costs.size, "事件单只写一行「事」。");
+        } else {
+            ensure(ticket.stakes && ticket.costs.size <= 1, "检或钟必须有一行「约」，至多一行「耗」。");
+        }
+        return ticket;
+    }
+    function die(sides) {
+        const range = 2 ** 32;
+        const limit = range - range % sides;
+        const sample = new Uint32Array(1);
+        do { globalThis.crypto.getRandomValues(sample); } while (sample[0] >= limit);
+        return sample[0] % sides + 1;
+    }
+    function chance(stat, dc, attack = false) {
+        const minimum = Math.max(attack ? 2 : 1, Math.min(attack ? 20 : 21, dc - stat.bonus));
+        const normal = (21 - minimum) / 20;
+        return stat.mode === "优" ? 1 - (1 - normal) ** 2 : stat.mode === "劣" ? normal ** 2 : normal;
+    }
+    function roll(stat, dc, draw) {
+        const dice = [draw(20)];
+        if (stat.mode !== "平") dice.push(draw(20));
+        const kept = stat.mode === "劣" ? Math.min(...dice) : Math.max(...dice);
+        const total = kept + stat.bonus;
+        return { kept, margin: total - dc, log: `${stat.mode}d20[${dice.join(",")}] ${kept}${signed(stat.bonus)}=${total} 对 ${dc}` };
+    }
+    const penalty = unit => unit.kind === "人" ? 0 : unit.hp * 5 <= unit.max ? 2 : unit.hp * 2 <= unit.max ? 1 : 0;
+    function targetTest(move, source, target) {
+        const save = move.kind === "术";
+        const stat = { ...move.stat, bonus: move.stat.bonus - penalty(save ? target : source) };
+        return { stat, dc: save ? move.dc : target.ac };
+    }
+    function preview(ticket) {
+        const parts = [`#${ticket.id}`];
+        if (ticket.kind === "事") {
+            parts.push(`${ticket.subject} · 事件触发 ${percent(ticket.risk / 6)}`);
+        } else if (ticket.kind === "战") {
+            parts.push("轮初预估 · 依序执行");
+            for (const move of ticket.actions) {
+                const line = `${move.actor} → ${move.target}`;
+                if (move.kind === "疗") {
+                    parts.push(`${line} 回复 (d${move.sides}+3)×${scales[ticket.units.get(move.actor).kind]}`);
+                } else {
+                    const { stat, dc } = targetTest(move, ticket.units.get(move.actor), ticket.units.get(move.target));
+                    const attack = move.kind === "攻";
+                    parts.push(`${line} ${attack ? "命中" : "目标豁免"} ${percent(chance(stat, dc, attack))}（${stat.mode} ${signed(stat.bonus)} 对 ${dc}）`);
+                }
+            }
+        } else {
+            const { stat, dc } = ticket;
+            const full = chance(stat, dc);
+            const near = chance(stat, dc - 3) - full;
+            parts.push(`${ticket.subject} · ${stat.mode} ${signed(stat.bonus)} 对 ${dc}`);
+            parts.push(`达标 ${percent(full)}（含大成 ${percent(chance(stat, dc + 6))}）`);
+            parts.push(`${ticket.kind === "钟" ? "双推进" : "可交易"} ${percent(near)} · 未达 ${percent(1 - full - near)}`);
+            parts.push(ticket.stakes.join(" / "));
+        }
+        for (const [owner, cost] of ticket.costs) parts.push(`${owner} ${cost.item} ${cost.now}→${cost.now - cost.used}（执行才扣）`);
+        return parts.join("\n");
+    }
+    function spend(lines, owner, cost) {
+        if (cost) lines.push(`${owner} ${cost.item} ${cost.now}→${cost.now - cost.used}`);
+    }
+    function resolveCheck(ticket, draw, lines) {
+        const test = roll(ticket.stat, ticket.dc, draw);
+        const gap = test.margin;
+        const tier = gap >= 6 ? 0 : gap >= 0 ? 1 : gap >= -3 ? 2 : gap >= -7 ? 3 : 4;
+        const [win, price, loss] = ticket.stakes;
+        lines.push(`${ticket.subject} ${test.log}，差${signed(gap)} · ${labels[tier]}`);
+        for (const [owner, cost] of ticket.costs) spend(lines, owner, cost);
+        if (ticket.kind === "检") {
+            if (tier === 2) lines.push(`停下等玩家选：接受「${price}」换「${win}」；否则「${loss}」。禁止重掷。`);
+            else lines.push(`${tier < 2 ? win : loss}${tier === 0 ? "；同场下次相关检定占优" : tier === 4 ? "；同场下次相关检定受劣" : ""}`);
+        } else {
+            const [progress, goal] = ticket.progress;
+            const [danger, limit] = ticket.danger;
+            const [gain, exposure] = clockSteps[tier];
+            const after = Math.min(goal, progress + gain);
+            const risk = Math.min(limit, danger + exposure);
+            lines.push(`进度 ${progress}→${after}/${goal}；危险 ${danger}→${risk}/${limit}`);
+            if (after === goal) lines.push(`目标兑现：${win}`);
+            if (risk === limit) lines.push(`危险兑现：${loss}`);
+            if (after !== goal && risk !== limit) lines.push(`继续，当前阻力：${price}。本步确实改变局势，不重复同一动作。`);
+        }
+    }
+    function resolveBattle(ticket, draw, lines) {
+        const units = new Map([...ticket.units].map(([actor, unit]) => [actor, { ...unit }]));
+        for (const move of ticket.actions) {
+            const { actor, target, kind, sides } = move;
+            const source = units.get(actor);
+            const victim = units.get(target);
+            const scale = scales[source.kind];
+            const prefix = `${actor}→${target}`;
+            if (!source.hp || (!victim.hp && kind !== "疗") || (kind === "疗" && (victim.hp === victim.max || (!victim.hp && victim.kind !== "人")))) {
+                lines.push(`${prefix} 行动失效，不扣费、不改靶。`);
+                continue;
+            }
+            spend(lines, actor, ticket.costs.get(actor));
+            if (kind === "疗") {
+                const amount = draw(sides);
+                const healed = Math.min((amount + 3) * scale, victim.max - victim.hp);
+                victim.hp += healed;
+                lines.push(`${prefix} 疗(d${sides}[${amount}]+3)×${scale}，实际回复${healed}。`);
+                continue;
+            }
+            const { stat, dc } = targetTest(move, source, victim);
+            const test = roll(stat, dc, draw);
+            const attack = kind === "攻";
+            const critical = attack && test.kept === 20;
+            const resisted = !attack && test.margin >= 0;
+            const detail = `${prefix} ${attack ? "攻" : "守方豁免"} ${test.log}`;
+            if (attack && !critical && (test.kept === 1 || test.margin < 0)) {
+                lines.push(`${detail}，未命中。`);
+                continue;
+            }
+            if (!sides) {
+                lines.push(`${detail}，${resisted ? "抵抗" : "缚足至下轮末，不能移动，仍可行动"}。`);
+                continue;
+            }
+            const dice = [draw(sides)];
+            if (critical || !attack) dice.push(draw(sides));
+            const modifier = attack ? stat.modifier : 0;
+            const total = Math.max(1, dice.reduce((sum, value) => sum + value, modifier)) * scale;
+            const damage = resisted ? Math.floor(total / 2) : total;
+            const absorbed = Math.min(victim.shield, damage);
+            const lost = Math.min(victim.hp, damage - absorbed);
+            victim.shield -= absorbed;
+            victim.hp -= lost;
+            const result = attack ? critical ? "重击" : "命中" : resisted ? "豁免减半" : "豁免失败";
+            lines.push(`${detail}，${result} (d${sides}[${dice.join(",")}]${signed(modifier)})×${scale} 结算${damage}，盾−${absorbed}，${victim.kind === "人" ? "HP" : "船体"}−${lost}${!victim.hp ? "，失能" : ""}。`);
+        }
+        for (const [actor, unit] of units) {
+            const health = Math.max(unit.hp ? 1 : 0, Math.round(unit.hp / unit.max * 100));
+            lines.push(`${actor} ${unit.hp}/${unit.max} 盾${unit.shield} ${unit.kind === "人" ? `健康${health}` : `损伤${100 - health}%`}${unit.hp ? "" : " 失能"}`);
+        }
+    }
+    function resolve(ticket, draw = die) {
+        const lines = [`【裁定 ${ticket.id}】`, ticket.key, "——实掷——"];
+        if (ticket.kind === "战") resolveBattle(ticket, draw, lines);
+        else if (ticket.kind === "事") {
+            const face = draw(6);
+            lines.push(`${ticket.subject} d6[${face}] ≤ ${ticket.risk}？${face <= ticket.risk ? "是" : "否，照常经过，不补事件"}`);
+            if (face <= ticket.risk) {
+                const event = draw(6);
+                lines.push(`类型 d6[${event}] ${events[event - 1]}；仅引入一个有因果的局面，未判定应对。`);
+            }
+        } else resolveCheck(ticket, draw, lines);
+        lines.push("【裁定完】");
+        return lines.join("\n");
+    }
+    function ledger(scope, ticket, commit = false) {
+        ensure(scope.trim(), "请指定团名。不同存档请用不同团名。");
+        const key = `twin-d20:1:${scope}:${ticket.id}`;
+        const saved = globalThis.localStorage.getItem(key);
+        if (saved !== null) {
+            const record = JSON.parse(saved);
+            ensure(record.key === ticket.key, `#${ticket.id} 在本团已有不同的封盘记录。请核对当前团名和上次票号，不要覆盖已掷结果。`);
+            return record.receipt;
+        }
+        if (!commit) return null;
+        const receipt = resolve(ticket);
+        globalThis.localStorage.setItem(key, JSON.stringify({ key: ticket.key, receipt }));
+        return receipt;
+    }
+    return { parse, preview, ledger, resolve, chance };
+})();
+
+(() => {
+    "use strict";
+    const context = () => globalThis.SillyTavern.getContext();
+    const widget = "twin-d20-judge";
+    function current() {
+        const ctx = context();
+        const chatId = ctx.getCurrentChatId?.() || ctx.chatId;
+        const message = ctx.chat?.at(-1);
+        if (!chatId || !message || message.is_user || message.is_system || !message.mes?.includes("【待骰")) return null;
+        const owner = ctx.groupId || ctx.characters?.[ctx.characterId]?.avatar || ctx.characterId;
+        return { text: message.mes, scope: `酒馆:${owner}:${chatId}`, index: ctx.chat.length - 1 };
+    }
+    function mount() {
+        document.getElementById(widget)?.remove();
+        const active = current();
+        if (!active) return;
+        const block = document.querySelector(`#chat .mes[mesid="${active.index}"] .mes_block`);
+        if (!block) return;
+        const box = document.createElement("div");
+        box.id = widget;
+        box.style.cssText = "margin:10px 0;padding:10px 14px;border:1px solid #caae7688;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.93em;line-height:1.6";
+        const info = document.createElement("div");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "menu_button";
+        button.style.cssText = "width:auto;margin:8px 0 0;padding:7px 12px";
+        const status = document.createElement("div");
+        box.append(info, button, status);
+        block.append(box);
+        try {
+            const ticket = TwinD20.parse(active.text);
+            const result = TwinD20.ledger(active.scope, ticket);
+            info.textContent = "双界 D20  ·  " + TwinD20.preview(ticket);
+            button.textContent = result ? "取回原裁定" : "封盘掷骰并填入输入框";
+            button.onclick = () => {
+                try {
+                    const now = current();
+                    if (!now || now.scope !== active.scope || now.index !== active.index || now.text !== active.text) {
+                        mount();
+                        return;
+                    }
+                    const field = document.querySelector("#send_textarea");
+                    const ctx = context();
+                    if (!field || field.disabled || field.value.trim() || ctx.streamingProcessor || (typeof ctx.isGenerating === "function" && ctx.isGenerating())) {
+                        status.textContent = "请等待生成结束并清空输入框，不会覆盖草稿。";
+                        return;
+                    }
+                    field.value = TwinD20.ledger(active.scope, ticket, true);
+                    field.dispatchEvent(new Event("input", { bubbles: true }));
+                    field.focus();
+                    button.textContent = "取回原裁定";
+                    status.textContent = "已填入，请核对后手动发送。";
+                } catch (error) {
+                    status.textContent = error.message;
+                }
+            };
+        } catch (error) {
+            info.textContent = `双界 D20 · 未掷骰：${error.message}`;
+            button.remove();
+        }
+    }
+    const { eventSource, eventTypes } = context();
+    let timer;
+    function refresh() {
+        clearTimeout(timer);
+        timer = setTimeout(mount, 150);
+    }
+    for (const type of ["APP_READY", "CHAT_CHANGED", "CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED", "MESSAGE_SWIPED", "MESSAGE_UPDATED", "MESSAGE_DELETED", "GENERATION_ENDED"]) {
+        if (eventTypes[type]) eventSource.on(eventTypes[type], refresh);
+    }
+    refresh();
+})();
